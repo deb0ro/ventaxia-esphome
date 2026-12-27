@@ -60,6 +60,11 @@
 #   Start  first 2 min after boot without a valid outdoor temperature: Low, no bypass decisions
 #   Cold   extract < 5 C (heating failure) -> both fans stop, 5 min test run at Low every hour. It is only
 #          released by a VALID reading > 7 C; losing TEMP1 keeps it. House temperature: TEMP1, else HA (15 min)
+#   Hold   TEMP1 sits in the unit's extract path: without extract airflow (cooker hood, fan stopped) it reads the
+#          core, not the house (hood at 5 C outdoor: 22 -> 14 C in 20 min, 16./17.11.2026). Until the extract fan
+#          has run (>= 15 %, >= 300 rpm) for 5 min again, the control AND the published TEMP1 use the last value
+#          read with airflow (at most 3 h old). The Cold stop never STARTS on an unrepresentative reading; its
+#          release (test run) uses the live reading
 #   Dry    "Dry air protection": indoor RH from HA (median of the Zigbee rooms, max 30 min old, API connected)
 #          below "Humidity minimum" -> Auto at most Low (also caps free cooling); 3 % hysteresis
 #   Frost  outdoor below "Frost start" (1 C hysteresis). Bypass mode: bypass open (also while the cooker hood runs).
@@ -200,6 +205,18 @@ globals:
   - id: t2_ok_ms
     type: uint32_t
     initial_value: "0"
+  - id: ext_flow_since          # millis() since the extract fan has airflow (0 = no airflow now), see "Hold"
+    type: uint32_t
+    initial_value: "0"
+  - id: t1_hold                 # last TEMP1 read with extract airflow
+    type: float
+    initial_value: "NAN"
+  - id: t1_hold_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: t1_held                 # true = control and the published TEMP1 use t1_hold
+    type: bool
+    initial_value: "false"
   - id: ha_out_ms               # millis() of the last backup outdoor / indoor RH value from HA
     type: uint32_t
     initial_value: "0"
@@ -437,6 +454,19 @@ script:
           }
           if (!id(boot_done) && now >= 120000UL) id(boot_done) = true;
           const bool starting = !id(boot_done);
+          // TEMP1 hold (see the header, 22.11.2026)
+          const float t_ext_live = t_ext;
+          {
+            const float r = id(fan1_rpm).state;
+            const bool flow = id(cur_ext) >= 15.0f && std::isfinite(r) && r >= 300.0f;
+            if (!flow) id(ext_flow_since) = 0;
+            else if (id(ext_flow_since) == 0) id(ext_flow_since) = now | 1u;
+          }
+          const bool ext_rep = id(ext_flow_since) != 0 && (now - id(ext_flow_since)) >= 300000UL;
+          if (t1_ok && ext_rep) { id(t1_hold) = t_ext; id(t1_hold_ms) = now | 1u; id(t1_held) = false; }
+          else if (t1_ok && fresh(id(t1_hold_ms), 10800000UL)) { t_ext = id(t1_hold); id(t1_held) = true; }
+          else id(t1_held) = false;
+          const bool ext_trust = !t1_ok || ext_rep || id(t1_held);   // false = live TEMP1 without airflow
 
           int mode = id(cfg)[2];
           if (mode > 4) mode = 0;
@@ -546,11 +576,11 @@ script:
           }
           // house too cold (heating failure): stop, 5 min test run every hour
           // (review 2, P1-2) without a valid house temperature an active stop is KEPT, never released
-          if (ext_ok && !id(cold_stop) && t_ext < 5.0f) { id(cold_stop) = true; id(cold_since) = now; }
+          if (ext_ok && ext_trust && !id(cold_stop) && t_ext < 5.0f) { id(cold_stop) = true; id(cold_since) = now; }
           if (id(cold_stop)) {
             const uint32_t el = now - id(cold_since);
             const bool test = el >= 3600000UL && (el % 3600000UL) < 300000UL;
-            if (test && ext_ok && t_ext > 7.0f) id(cold_stop) = false;
+            if (test && ext_ok && t_ext_live > 7.0f) id(cold_stop) = false;   // live reading, not the hold
             if (id(cold_stop)) {
               if (test) { sup = id(low_sup).state; ext = id(low_ext).state; why = "Room too cold: test run"; }
               else      { sup = 0; ext = 0; why = "Room too cold: fans off"; }
@@ -825,8 +855,7 @@ text_sensor:
       if (!fe && !fsp) {
         const uint32_t le = std::max(id(fil_eval_e), id(fil_eval_s));
         if (le == 0) return std::string("Not evaluated yet (needs a steady level, bypass closed, no hood)");
-        snprintf(b, sizeof(b), "Not measuring now (last sample %u min ago)", (unsigned) ((now - le) / 60000UL));
-        return std::string(b);
+        return std::string("Not measuring now");   // no minute counter: it rewrote the HA history every minute
       }
       const float al = id(filter_alarm).state;
       const float de = fe ? id(fil_dev_e) : NAN, ds = fsp ? id(fil_dev_s) : NAN;
@@ -955,9 +984,9 @@ sensor:
     accuracy_decimals: 0
     update_interval: never
   - platform: ntc
-    id: temp_extract
+    id: temp_extract              # live TEMP1 for the control (internal); HA gets temp_extract_pub (hold applied)
+    internal: true
     sensor: ntc1_r
-    name: "Extract air temperature (TEMP1)"
     calibration:
       b_constant: ${ntc_b}
       reference_temperature: 25°C
@@ -967,6 +996,17 @@ sensor:
           window_size: 5
           send_every: 1
           send_first_at: 1
+    on_value:
+      - lambda: |-
+          id(temp_extract_pub).publish_state(id(t1_held) ? id(t1_hold) : x);
+  - platform: template
+    id: temp_extract_pub          # same name as before = same HA entity and statistics
+    name: "Extract air temperature (TEMP1)"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
   - platform: ntc
     id: temp_outdoor
     sensor: ntc2_r
